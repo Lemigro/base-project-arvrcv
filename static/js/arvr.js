@@ -10,7 +10,7 @@
 "use strict";
 
 /* ── Estado local ── */
-const localState = { objects: {}, skyColor: "#87CEEB" };
+const localState = { objects: {}, people: {}, skyColor: "#87CEEB" };
 let socket = null;
 
 /* ── Elementos DOM ── */
@@ -44,7 +44,132 @@ function escHtml(str) {
 function updateCounts() {
   const n = Object.keys(localState.objects).length;
   objCountEl.textContent = n;
-  objCountBadge.textContent = `${n} objeto${n !== 1 ? "s" : ""}`;
+  const p = Object.keys(localState.people).length;
+  objCountBadge.textContent = `${n} objeto${n !== 1 ? "s" : ""} • ${p} pessoa${p !== 1 ? "s" : ""}`;
+}
+
+function personEntityId(uid) {
+  return `person-${String(uid).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+}
+
+function createPersonEntity(person) {
+  const root = document.createElement("a-entity");
+  root.setAttribute("id", personEntityId(person.uid));
+  root.setAttribute("position", `${person.position.x} ${person.position.y} ${person.position.z}`);
+
+  const base = document.createElement("a-cylinder");
+  base.setAttribute("height", "0.06");
+  base.setAttribute("radius", "0.24");
+  base.setAttribute("position", "0 0.03 0");
+  base.setAttribute("material", "color: #FF6B6B; metalness: 0.12; roughness: 0.7");
+  root.appendChild(base);
+
+  const torso = document.createElement("a-box");
+  torso.setAttribute("width", "0.32");
+  torso.setAttribute("height", "0.5");
+  torso.setAttribute("depth", "0.2");
+  torso.setAttribute("position", "0 0.55 0");
+  torso.setAttribute("material", "color: #4CC3D9; metalness: 0.15; roughness: 0.78");
+  root.appendChild(torso);
+
+  const head = document.createElement("a-box");
+  head.setAttribute("width", "0.22");
+  head.setAttribute("height", "0.22");
+  head.setAttribute("depth", "0.22");
+  head.setAttribute("position", "0 0.92 0");
+  head.setAttribute("material", "color: #FFD6A5; metalness: 0.08; roughness: 0.86");
+  root.appendChild(head);
+
+  const leftArm = document.createElement("a-box");
+  leftArm.setAttribute("width", "0.09");
+  leftArm.setAttribute("height", "0.36");
+  leftArm.setAttribute("depth", "0.09");
+  leftArm.setAttribute("position", "-0.22 0.56 0");
+  leftArm.setAttribute("material", "color: #7DD3FC; metalness: 0.1; roughness: 0.82");
+  root.appendChild(leftArm);
+
+  const rightArm = document.createElement("a-box");
+  rightArm.setAttribute("width", "0.09");
+  rightArm.setAttribute("height", "0.36");
+  rightArm.setAttribute("depth", "0.09");
+  rightArm.setAttribute("position", "0.22 0.56 0");
+  rightArm.setAttribute("material", "color: #7DD3FC; metalness: 0.1; roughness: 0.82");
+  root.appendChild(rightArm);
+
+  const leftLeg = document.createElement("a-box");
+  leftLeg.setAttribute("width", "0.1");
+  leftLeg.setAttribute("height", "0.32");
+  leftLeg.setAttribute("depth", "0.1");
+  leftLeg.setAttribute("position", "-0.08 0.22 0");
+  leftLeg.setAttribute("material", "color: #9CA3AF; metalness: 0.08; roughness: 0.9");
+  root.appendChild(leftLeg);
+
+  const rightLeg = document.createElement("a-box");
+  rightLeg.setAttribute("width", "0.1");
+  rightLeg.setAttribute("height", "0.32");
+  rightLeg.setAttribute("depth", "0.1");
+  rightLeg.setAttribute("position", "0.08 0.22 0");
+  rightLeg.setAttribute("material", "color: #9CA3AF; metalness: 0.08; roughness: 0.9");
+  root.appendChild(rightLeg);
+
+  const label = document.createElement("a-text");
+  label.setAttribute("value", person.name || `Pessoa ${person.id}`);
+  label.setAttribute("position", "0 1.2 0");
+  label.setAttribute("align", "center");
+  label.setAttribute("color", "#FFFFFF");
+  label.setAttribute("side", "double");
+  label.setAttribute("width", "4");
+  root.appendChild(label);
+
+  return root;
+}
+
+function upsertPerson(person) {
+  const container = document.getElementById("peopleEntities");
+  if (!container) return;
+  const id = personEntityId(person.uid);
+  let el = document.getElementById(id);
+  if (!el) {
+    el = createPersonEntity(person);
+    container.appendChild(el);
+  }
+  el.setAttribute("position", `${person.position.x} ${person.position.y} ${person.position.z}`);
+  const label = el.querySelector("a-text");
+  if (label) label.setAttribute("value", person.name || `Pessoa ${person.id}`);
+  localState.people[person.uid] = person;
+}
+
+function syncPeople(people) {
+  const active = new Set();
+  people.forEach((person) => {
+    active.add(person.uid);
+    upsertPerson(person);
+  });
+
+  Object.keys(localState.people).forEach((uid) => {
+    if (!active.has(uid)) {
+      const el = document.getElementById(personEntityId(uid));
+      if (el) el.remove();
+      delete localState.people[uid];
+    }
+  });
+
+  updateCounts();
+}
+
+function orientPeopleToCamera() {
+  const camera = document.querySelector("a-camera");
+  if (camera && camera.object3D) {
+    const target = camera.object3D.getWorldPosition(new AFRAME.THREE.Vector3());
+    Object.values(localState.people).forEach((person) => {
+      const el = document.getElementById(personEntityId(person.uid));
+      if (el && el.object3D) {
+        const pos = el.object3D.position;
+        el.object3D.lookAt(target.x, pos.y, target.z);
+      }
+    });
+  }
+  requestAnimationFrame(orientPeopleToCamera);
 }
 
 /* ── Cena A-Frame helpers ── */
@@ -112,6 +237,11 @@ function initSocket() {
     localState.skyColor = state.sky_color;
     state.objects.forEach(addObjectToScene);
     updateCounts();
+  });
+
+  socket.on("people_state", ({ people = [] }) => {
+    log(`Presença CV→VR: ${people.length} pessoa(s)`);
+    syncPeople(people);
   });
 
   socket.on("object_added", (obj) => {
@@ -254,3 +384,4 @@ function toggleAnimation(id) {
 
 /* ── Inicialização ── */
 document.addEventListener("DOMContentLoaded", initSocket);
+document.addEventListener("DOMContentLoaded", orientPeopleToCamera);

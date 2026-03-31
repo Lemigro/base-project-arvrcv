@@ -20,7 +20,7 @@ import numpy as np
 import mediapipe as mp
 from mediapipe.tasks.python import vision as mp_vision
 from mediapipe.tasks.python import BaseOptions as MpBaseOptions
-from flask import Flask, render_template
+from flask import Flask, render_template, request
 from flask_socketio import SocketIO, emit, join_room, leave_room
 
 # ---------------------------------------------------------------------------
@@ -135,6 +135,240 @@ scene_state = {
 # Contadores simples de conexões
 connected_clients = {"arvr": 0, "cv": 0, "cv3d": 0, "worldgen": 0}
 
+# Registro simples de identidades faciais (em memória)
+face_registry = {
+    "next_id": 1,
+    "profiles": [],  # [{id, name, descriptor, samples}]
+}
+last_face_candidates = {}  # sid -> [{box, descriptor}]
+
+# Estado de presença CV -> AR/VR (mini metaverso)
+mr_presence_state = {
+    "sources": {},           # sid -> {"tracks": {id: track}, "next_local_id": int}
+}
+
+
+def _sanitize_sid(sid: str) -> str:
+    return "".join(ch for ch in (sid or "") if ch.isalnum())[:8] or "anon"
+
+
+def _ensure_source_state(sid: str):
+    if sid not in mr_presence_state["sources"]:
+        mr_presence_state["sources"][sid] = {
+            "tracks": {},
+            "next_local_id": 1,
+        }
+    return mr_presence_state["sources"][sid]
+
+
+def _face_center(face):
+    return (face["x"] + face["w"] / 2.0, face["y"] + face["h"] / 2.0)
+
+
+def _update_source_tracks(source_state: dict, faces: list):
+    """Associa detecções a trilhas locais usando distância entre centróides."""
+    tracks = source_state["tracks"]
+    max_dist = 90.0
+
+    for tid in tracks:
+        tracks[tid]["missed"] += 1
+
+    used_tracks = set()
+    for face in faces:
+        cx, cy = _face_center(face)
+        best_id = None
+        best_dist = max_dist
+        for tid, tr in tracks.items():
+            if tid in used_tracks:
+                continue
+            dist = float(np.hypot(cx - tr["cx"], cy - tr["cy"]))
+            if dist < best_dist:
+                best_dist = dist
+                best_id = tid
+
+        if best_id is None:
+            tid = source_state["next_local_id"]
+            source_state["next_local_id"] += 1
+            tracks[tid] = {
+                "id": tid,
+                "cx": cx,
+                "cy": cy,
+                "x": face["x"],
+                "y": face["y"],
+                "w": face["w"],
+                "h": face["h"],
+                "name": face.get("name"),
+                "missed": 0,
+            }
+            used_tracks.add(tid)
+        else:
+            tr = tracks[best_id]
+            tr["cx"] = cx
+            tr["cy"] = cy
+            tr["x"] = face["x"]
+            tr["y"] = face["y"]
+            tr["w"] = face["w"]
+            tr["h"] = face["h"]
+            if face.get("name"):
+                tr["name"] = face.get("name")
+            tr["missed"] = 0
+            used_tracks.add(best_id)
+
+    stale_ids = [tid for tid, tr in tracks.items() if tr["missed"] > 10]
+    for tid in stale_ids:
+        tracks.pop(tid, None)
+
+
+def _map_face_to_world(track: dict, frame_w: int, frame_h: int, slot: int):
+    """Mapeia caixa 2D da câmera para posição aproximada no mundo 3D."""
+    cx = track["cx"]
+    cy = track["cy"]
+    fw = max(track["w"], 1)
+
+    x_norm = (cx / max(frame_w, 1)) - 0.5
+    y_norm = 0.5 - (cy / max(frame_h, 1))
+    size_norm = min(max(fw / max(frame_w, 1), 0.05), 0.35)
+
+    # Mantém cada câmera em uma faixa diferente no eixo X para evitar sobreposição.
+    # Faixas compactas para manter entidades sempre no campo de visão.
+    lane_offset = (slot - 1) * 4.0
+    x_world = (x_norm * 8.0) + lane_offset
+    y_world = min(max(1.6 + (y_norm * 1.8), 0.8), 2.8)
+    z_world = -(8.0 - ((size_norm - 0.05) / 0.30) * 5.0)
+
+    return {
+        "x": round(float(x_world), 3),
+        "y": round(float(y_world), 3),
+        "z": round(float(z_world), 3),
+    }
+
+
+def _extract_face_descriptor(frame: np.ndarray, face_box: dict):
+    """Extrai descritor compacto de face para reconhecimento simples."""
+    x = max(0, int(face_box.get("x", 0)))
+    y = max(0, int(face_box.get("y", 0)))
+    w = max(1, int(face_box.get("w", 1)))
+    h = max(1, int(face_box.get("h", 1)))
+    h_img, w_img = frame.shape[:2]
+    x2 = min(w_img, x + w)
+    y2 = min(h_img, y + h)
+    if x2 <= x or y2 <= y:
+        return None
+
+    crop = frame[y:y2, x:x2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    resized = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
+    vec = resized.astype(np.float32).reshape(-1)
+    vec -= float(np.mean(vec))
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-6:
+        return None
+    vec /= norm
+    return vec
+
+
+def _match_face_descriptor(descriptor: np.ndarray):
+    """Retorna (perfil, score) por similaridade de cosseno."""
+    best_profile = None
+    best_score = -1.0
+    for profile in face_registry["profiles"]:
+        ref = np.array(profile["descriptor"], dtype=np.float32)
+        score = float(np.dot(descriptor, ref))
+        if score > best_score:
+            best_score = score
+            best_profile = profile
+
+    if best_profile is not None and best_score >= 0.86:
+        return best_profile, best_score
+    return None, best_score
+
+
+def _register_face_descriptor(name: str, descriptor: np.ndarray):
+    clean_name = (name or "").strip()[:40]
+    if not clean_name:
+        return None
+
+    existing = None
+    for profile in face_registry["profiles"]:
+        if profile["name"].lower() == clean_name.lower():
+            existing = profile
+            break
+
+    if existing is None:
+        new_id = face_registry["next_id"]
+        face_registry["next_id"] += 1
+        profile = {
+            "id": new_id,
+            "name": clean_name,
+            "descriptor": descriptor.tolist(),
+            "samples": 1,
+        }
+        face_registry["profiles"].append(profile)
+        return profile
+
+    samples = max(1, int(existing.get("samples", 1)))
+    ref = np.array(existing["descriptor"], dtype=np.float32)
+    merged = ((ref * samples) + descriptor) / float(samples + 1)
+    merged_norm = float(np.linalg.norm(merged))
+    if merged_norm > 1e-6:
+        merged /= merged_norm
+    existing["descriptor"] = merged.tolist()
+    existing["samples"] = samples + 1
+    return existing
+
+
+def _public_face_registry():
+    return {
+        "profiles": [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "samples": p.get("samples", 1),
+            }
+            for p in face_registry["profiles"]
+        ]
+    }
+
+
+def _collect_people_state(frame_w: int, frame_h: int):
+    people = []
+    active_sids = sorted(mr_presence_state["sources"].keys())
+    slot_by_sid = {sid: idx + 1 for idx, sid in enumerate(active_sids)}
+
+    for sid, src in mr_presence_state["sources"].items():
+        sid_short = _sanitize_sid(sid)
+        slot = slot_by_sid.get(sid, 1)
+        for tid, tr in src["tracks"].items():
+            if tr.get("missed", 0) > 2:
+                continue
+            label = tr.get("name") or f"Cam{slot}-P{tid}"
+            people.append({
+                "uid": f"{sid_short}-{tid}",
+                "source": sid_short,
+                "source_slot": slot,
+                "id": int(tid),
+                "name": label,
+                "position": _map_face_to_world(tr, frame_w, frame_h, slot),
+                "bbox": {
+                    "x": int(tr["x"]),
+                    "y": int(tr["y"]),
+                    "w": int(tr["w"]),
+                    "h": int(tr["h"]),
+                },
+            })
+    return people
+
+
+def _emit_people_state(frame_w: int, frame_h: int):
+    socketio.emit("people_state", {"people": _collect_people_state(frame_w, frame_h)}, to="arvr")
+
+
+def _clear_source_presence(sid: str):
+    if sid in mr_presence_state["sources"]:
+        mr_presence_state["sources"].pop(sid, None)
+        _emit_people_state(640, 480)
+    last_face_candidates.pop(sid, None)
+
 # ---------------------------------------------------------------------------
 # OpenAI – AI World Generator
 # ---------------------------------------------------------------------------
@@ -172,7 +406,7 @@ Return ONLY valid JSON (no markdown, no explanation). The JSON schema:
     "density": 0.012        // 0.005 (light) to 0.03 (heavy)
   },
   "lights": {
-    "skyColor": "#hex",             // hemisphere sky color
+            label = tr.get("name") or f"Cam{slot}-P{tid}"
     "groundColor": "#hex",          // hemisphere ground color
     "hemisphereIntensity": 0.6,
     "ambientColor": "#hex",
@@ -540,6 +774,7 @@ def on_connect():
 @socketio.on("disconnect")
 def on_disconnect():
     logger.info("Cliente desconectado")
+    _clear_source_presence(request.sid)
 
 
 # ---------------------------------------------------------------------------
@@ -553,6 +788,7 @@ def on_join_arvr():
     connected_clients["arvr"] += 1
     logger.info("Cliente entrou na sala arvr. Total: %d", connected_clients["arvr"])
     emit("scene_state", scene_state)
+    emit("people_state", {"people": _collect_people_state(640, 480)})
 
 
 @socketio.on("leave_arvr")
@@ -660,12 +896,14 @@ def on_join_cv():
     connected_clients["cv"] += 1
     logger.info("Cliente entrou na sala cv. Total: %d", connected_clients["cv"])
     emit("cv_ready", {"message": "Servidor de Visão Computacional pronto."})
+    emit("face_registry", _public_face_registry())
 
 
 @socketio.on("leave_cv")
 def on_leave_cv():
     leave_room("cv")
     connected_clients["cv"] = max(0, connected_clients["cv"] - 1)
+    _clear_source_presence(request.sid)
 
 
 @socketio.on("cv_frame")
@@ -693,11 +931,36 @@ def on_cv_frame(data):
             emit("cv_result", {"error": "Não foi possível decodificar a imagem."})
             return
 
-        result_frame, detections = _apply_pipeline(frame, pipeline)
+        result_frame, detections = _apply_pipeline(frame, pipeline, request.sid)
 
         # Codifica resultado de volta para base64
         _, buffer = cv2.imencode(".jpg", result_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
         result_b64 = "data:image/jpeg;base64," + base64.b64encode(buffer).decode("utf-8")
+
+        if pipeline == "faces":
+            source_state = _ensure_source_state(request.sid)
+            face_boxes = []
+            for det in detections:
+                if det.get("type") == "faces":
+                    face_boxes = det.get("faces", [])
+                    break
+            _update_source_tracks(source_state, face_boxes)
+            people = _collect_people_state(frame.shape[1], frame.shape[0])
+            for det in detections:
+                if det.get("type") == "faces":
+                    det["people"] = [
+                        {
+                            "uid": p["uid"],
+                            "id": p["id"],
+                            "name": p["name"],
+                            "position": p["position"],
+                        }
+                        for p in people
+                        if p["source"] == _sanitize_sid(request.sid)
+                    ]
+            _emit_people_state(frame.shape[1], frame.shape[0])
+        else:
+            _clear_source_presence(request.sid)
 
         emit("cv_result", {
             "image": result_b64,
@@ -710,7 +973,7 @@ def on_cv_frame(data):
         emit("cv_result", {"error": str(exc)})
 
 
-def _apply_pipeline(frame: np.ndarray, pipeline: str):
+def _apply_pipeline(frame: np.ndarray, pipeline: str, sid: str | None = None):
     """Aplica um pipeline de visão computacional e retorna (frame_resultado, detecções)."""
     detections = []
 
@@ -735,10 +998,38 @@ def _apply_pipeline(frame: np.ndarray, pipeline: str):
         face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
         faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
         result = frame.copy()
+        face_boxes = []
+        candidates = []
         for (x, y, w, h) in faces:
+            box = {"x": int(x), "y": int(y), "w": int(w), "h": int(h)}
+            descriptor = _extract_face_descriptor(frame, box)
+            profile = None
+            score = -1.0
+            name = None
+            if descriptor is not None:
+                profile, score = _match_face_descriptor(descriptor)
+                if sid:
+                    candidates.append({"box": box, "descriptor": descriptor.tolist()})
+            if profile is not None:
+                name = profile["name"]
+
+            box["name"] = name
+            if score >= 0:
+                box["score"] = round(score, 3)
+            face_boxes.append(box)
+
             cv2.rectangle(result, (x, y), (x + w, y + h), (255, 0, 0), 2)
-            cv2.putText(result, "Rosto", (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)
-        detections.append({"type": "faces", "count": len(faces), "text": f"{len(faces)} rosto(s) detectado(s)"})
+            cv2.putText(result, name if name else "Rosto", (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)
+
+        if sid:
+            last_face_candidates[sid] = candidates
+
+        detections.append({
+            "type": "faces",
+            "count": len(faces),
+            "text": f"{len(faces)} rosto(s) detectado(s)",
+            "faces": face_boxes,
+        })
 
     elif pipeline == "color":
         # Segmentação por cor – detecta tons de verde (HSV)
@@ -872,6 +1163,43 @@ def _apply_pipeline(frame: np.ndarray, pipeline: str):
         detections.append({"type": "info", "text": "Pipeline desconhecido – imagem original"})
 
     return result, detections
+
+
+@socketio.on("register_face")
+def on_register_face(data):
+    """Registra a maior face do último frame com o nome informado."""
+    name = (data or {}).get("name", "")
+    clean_name = (name or "").strip()
+    if not clean_name:
+        emit("register_face_result", {"ok": False, "message": "Informe um nome válido."})
+        return
+
+    sid = request.sid
+    candidates = last_face_candidates.get(sid, [])
+    if not candidates:
+        emit("register_face_result", {
+            "ok": False,
+            "message": "Nenhuma face recente encontrada. Ative o pipeline de rostos e tente novamente.",
+        })
+        return
+
+    best = max(candidates, key=lambda c: int(c["box"]["w"]) * int(c["box"]["h"]))
+    descriptor = np.array(best["descriptor"], dtype=np.float32)
+    profile = _register_face_descriptor(clean_name, descriptor)
+    if profile is None:
+        emit("register_face_result", {"ok": False, "message": "Falha ao registrar a face."})
+        return
+
+    emit("register_face_result", {
+        "ok": True,
+        "message": f"Face registrada para {profile['name']} (amostras: {profile.get('samples', 1)}).",
+        "profile": {
+            "id": profile["id"],
+            "name": profile["name"],
+            "samples": profile.get("samples", 1),
+        },
+    })
+    socketio.emit("face_registry", _public_face_registry(), to="cv")
 
 
 def _count_fingers_tasks(landmarks, handedness):

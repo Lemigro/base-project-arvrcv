@@ -36,6 +36,8 @@ const detectionsList = document.getElementById("detectionsList");
 const detCount    = document.getElementById("detCount");
 const btnStartCam = document.getElementById("btnStartCam");
 const btnStopCam  = document.getElementById("btnStopCam");
+const personNameInput = document.getElementById("personName");
+const knownFacesEl = document.getElementById("knownFaces");
 
 /* ── Utilitários ── */
 function log(msg, type = "info") {
@@ -165,6 +167,24 @@ function sendFrame(dataUrl) {
   socket.emit("cv_frame", { image: dataUrl, pipeline: currentPipeline });
 }
 
+function registerFace() {
+  const name = (personNameInput?.value || "").trim();
+  if (!name) {
+    log("Digite um nome para cadastrar a face.", "warning");
+    personNameInput?.focus();
+    return;
+  }
+  if (currentPipeline !== "faces") {
+    log("Selecione o pipeline de rostos antes de cadastrar.", "warning");
+    return;
+  }
+  if (!socket || !socket.connected) {
+    log("Não conectado ao servidor.", "error");
+    return;
+  }
+  socket.emit("register_face", { name });
+}
+
 /* ── Socket.IO ── */
 function initSocket() {
   socket = io({ transports: ["websocket"] });
@@ -184,6 +204,20 @@ function initSocket() {
 
   socket.on("cv_ready", ({ message }) => {
     log(`Servidor: ${message}`);
+  });
+
+  socket.on("register_face_result", ({ ok, message }) => {
+    log(message, ok ? "info" : "error");
+  });
+
+  socket.on("face_registry", ({ profiles = [] }) => {
+    if (!knownFacesEl) return;
+    if (!profiles.length) {
+      knownFacesEl.textContent = "Nomes cadastrados: nenhum";
+      return;
+    }
+    const names = profiles.map((p) => `${p.name} (${p.samples || 1})`).join(", ");
+    knownFacesEl.textContent = `Nomes cadastrados: ${names}`;
   });
 
   socket.on("cv_result", (data) => {
@@ -233,10 +267,13 @@ function renderDetections(detections) {
     const icon = DETECTION_ICONS[det.type] || "📌";
     const countBadge = det.count !== undefined
       ? `<span class="det-count">${Number(det.count)}</span>` : "";
+    const peopleInfo = det.type === "faces" && Array.isArray(det.people) && det.people.length > 0
+      ? ` <span style="color:var(--secondary);font-size:.75rem">[${det.people.map(p => escHtml(p.name)).join(", ")}]</span>`
+      : "";
     return `
       <div class="detection-item">
         <span class="det-icon">${icon}</span>
-        <span class="det-text">${escHtml(det.text)}</span>
+        <span class="det-text">${escHtml(det.text)}${peopleInfo}</span>
         ${countBadge}
       </div>`;
   }).join("");
